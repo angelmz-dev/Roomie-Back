@@ -2,20 +2,65 @@
 import type { IMatchRepository, MatchWithUserDetails } from '../../domain/repositories/match.repository.interface.js';
 import { MatchEntity } from '../../domain/entities/match.entity.js';
 import { prisma } from '../database/prisma.client.js';
+import { isPrismaUniqueConstraintError } from '../http/utils/prisma-error.util.js';
+
+const MATCHED_USER_SELECT = {
+    id: true,
+    fullName: true,
+    profile: {
+        select: {
+            avatarUrl: true,
+            minBudget: true,
+            maxBudget: true,
+            preferredZones: true,
+            bio: true,
+        },
+    },
+} as const;
 
 export class PrismaMatchRepository implements IMatchRepository {
     public async create(user1Id: string, user2Id: string): Promise<MatchEntity> {
-        // Tupla ternaria para garantizar tipado estricto (evita string | undefined con noUncheckedIndexedAccess)
+        // Orden canónico para respetar el índice único @@unique([user1Id, user2Id])
         const [id1, id2] = user1Id < user2Id ? [user1Id, user2Id] : [user2Id, user1Id];
 
-        const match = await prisma.match.create({
-            data: {
-                user1Id: id1,
-                user2Id: id2,
-            },
-        });
+        try {
+            // Upsert idempotente: ante dos LIKE mutuos simultáneos garantiza exactamente 1 match sin error P2002
+            const match = await prisma.match.upsert({
+                where: {
+                    user1Id_user2Id: {
+                        user1Id: id1,
+                        user2Id: id2,
+                    },
+                },
+                create: {
+                    user1Id: id1,
+                    user2Id: id2,
+                },
+                update: {},
+            });
 
-        return new MatchEntity(match.id, match.user1Id, match.user2Id, match.createdAt);
+            return new MatchEntity(match.id, match.user1Id, match.user2Id, match.createdAt);
+        } catch (error: unknown) {
+            if (isPrismaUniqueConstraintError(error)) {
+                const existing = await prisma.match.findUnique({
+                    where: {
+                        user1Id_user2Id: {
+                            user1Id: id1,
+                            user2Id: id2,
+                        },
+                    },
+                });
+                if (existing) {
+                    return new MatchEntity(
+                        existing.id,
+                        existing.user1Id,
+                        existing.user2Id,
+                        existing.createdAt
+                    );
+                }
+            }
+            throw error;
+        }
     }
 
     public async findById(matchId: string): Promise<MatchEntity | null> {
@@ -33,16 +78,20 @@ export class PrismaMatchRepository implements IMatchRepository {
             where: {
                 OR: [{ user1Id: userId }, { user2Id: userId }],
             },
-            include: {
-                user1: { include: { profile: true } },
-                user2: { include: { profile: true } },
+            select: {
+                id: true,
+                user1Id: true,
+                createdAt: true,
+                user1: { select: MATCHED_USER_SELECT },
+                user2: { select: MATCHED_USER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
         });
 
-        // Mapeamos para devolver siempre los datos del "otro" roomie, no los del usuario actual
+        // Mapeamos para devolver siempre los datos públicos del "otro" roomie
         return matches.map((m) => {
             const otherUser = m.user1Id === userId ? m.user2 : m.user1;
+            const profile = otherUser.profile;
 
             return {
                 matchId: m.id,
@@ -50,9 +99,11 @@ export class PrismaMatchRepository implements IMatchRepository {
                 matchedUser: {
                     id: otherUser.id,
                     fullName: otherUser.fullName,
-                    email: otherUser.email,
-                    preferredZones: otherUser.profile?.preferredZones ?? [],
-                    maxBudget: otherUser.profile?.maxBudget ?? 0,
+                    avatarUrl: profile?.avatarUrl ?? null,
+                    minBudget: profile?.minBudget ?? null,
+                    maxBudget: profile?.maxBudget ?? null,
+                    preferredZones: profile?.preferredZones ?? [],
+                    bio: profile?.bio ?? null,
                 },
             };
         });

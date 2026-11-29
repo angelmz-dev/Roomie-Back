@@ -7,6 +7,7 @@ import { CreateInteractionUseCase } from '../../../application/use-cases/create-
 import { jwtAuthMiddleware } from '../middlewares/jwt-auth.middleware.js';
 import { GetMyMatchesUseCase } from '../../../application/use-cases/get-my-matches.use-case.js';
 import { MatchController } from '../controllers/match.controller.js';
+import { interactionRateLimiter } from '../middlewares/rate-limit.middleware.js';
 
 const router = Router();
 
@@ -19,13 +20,11 @@ const createInteractionUseCase = new CreateInteractionUseCase(interactionReposit
 
 // --- Instancias HTTP ---
 const interactionController = new InteractionController(createInteractionUseCase);
-//instancias match controller
 const getMyMatchesUseCase = new GetMyMatchesUseCase(matchRepository);
 const matchController = new MatchController(getMyMatchesUseCase);
 
 // --- Endpoints Privados ---
-router.post('/', jwtAuthMiddleware, interactionController.swipe);
-// Nuevo endpoint para obtener la bandeja de matches
+router.post('/', jwtAuthMiddleware, interactionRateLimiter, interactionController.swipe);
 router.get('/matches/me', jwtAuthMiddleware, matchController.getMyMatches);
 
 export { router as interactionRoutes };

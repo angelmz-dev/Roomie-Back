@@ -2,25 +2,32 @@
 import type { IInteractionRepository } from '../../domain/repositories/interaction.repository.interface.js';
 import { InteractionEntity, InteractionType } from '../../domain/entities/interaction.entity.js';
 import { prisma } from '../database/prisma.client.js';
-
+import { isPrismaUniqueConstraintError } from '../http/utils/prisma-error.util.js';
 
 export class PrismaInteractionRepository implements IInteractionRepository {
     public async save(interaction: InteractionEntity): Promise<InteractionEntity> {
-        const saved = await prisma.interaction.create({
-            data: {
-                fromUserId: interaction.fromUserId,
-                toUserId: interaction.toUserId,
-                type: interaction.type, // LIKE o DISLIKE
-            },
-        });
+        try {
+            const saved = await prisma.interaction.create({
+                data: {
+                    fromUserId: interaction.fromUserId,
+                    toUserId: interaction.toUserId,
+                    type: interaction.type, // LIKE o DISLIKE
+                },
+            });
 
-        return new InteractionEntity(
-            saved.id,
-            saved.fromUserId,
-            saved.toUserId,
-            saved.type as InteractionType,
-            saved.createdAt
-        );
+            return new InteractionEntity(
+                saved.id,
+                saved.fromUserId,
+                saved.toUserId,
+                saved.type as InteractionType,
+                saved.createdAt
+            );
+        } catch (error: unknown) {
+            if (isPrismaUniqueConstraintError(error)) {
+                throw new Error('Ya has interactuado con este perfil anteriormente.');
+            }
+            throw error;
+        }
     }
 
     public async checkMutualLike(fromUserId: string, toUserId: string): Promise<boolean> {
@@ -49,4 +56,3 @@ export class PrismaInteractionRepository implements IInteractionRepository {
         return existing !== null;
     }
 }
-

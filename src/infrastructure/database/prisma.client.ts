@@ -26,17 +26,42 @@ const adapter = new PrismaPg(pool);
 
 /**
  * 3. Patrón Singleton: Guardamos la instancia en el objeto global de Node.js
- * para evitar agotar las conexiones de Docker cuando 'tsx watch' recargue el servidor.
+ * para evitar agotar las conexiones cuando 'tsx watch' recargue el servidor.
  */
 const globalForPrisma = global as unknown as { prisma: PrismaClient };
 
 export const prisma =
     globalForPrisma.prisma ||
     new PrismaClient({
-        adapter, // <-- Inyectamos el adaptador requerido por Prisma 7
-        log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error'],
+        adapter,
+        log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
     });
 
 if (process.env.NODE_ENV !== 'production') {
     globalForPrisma.prisma = prisma;
+}
+
+export async function checkDatabaseHealth(): Promise<boolean> {
+    try {
+        await prisma.$queryRaw`SELECT 1`;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+let disconnectPromise: Promise<void> | null = null;
+
+export function disconnectDatabase(): Promise<void> {
+    if (!disconnectPromise) {
+        disconnectPromise = (async () => {
+            try {
+                await prisma.$disconnect();
+            } finally {
+                await pool.end();
+            }
+        })();
+    }
+
+    return disconnectPromise;
 }
