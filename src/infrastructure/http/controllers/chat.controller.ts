@@ -1,6 +1,11 @@
+// src/infrastructure/http/controllers/chat.controller.ts
 import type { Request, Response } from 'express';
 import { GetChatHistoryUseCase } from '../../../application/use-cases/get-chat-history.use-case.js';
 import type { ChatHistoryCursor } from '../../../domain/repositories/chat-message.repository.interface.js';
+import {
+    isInternalDatabaseError,
+    sanitizeHttpErrorMessage,
+} from '../utils/prisma-error.util.js';
 
 const MAX_IDENTIFIER_LENGTH = 100;
 
@@ -102,16 +107,18 @@ export class ChatController {
                 },
             });
         } catch (error: unknown) {
-            const errorMessage =
-                error instanceof Error
-                    ? error.message
-                    : 'Error al consultar el historial de conversación.';
+            const errorMessage = sanitizeHttpErrorMessage(
+                error,
+                'Error al consultar el historial de conversación.'
+            );
 
-            const status = errorMessage.includes('permiso')
-                ? 403
-                : errorMessage.includes('no existe')
-                  ? 404
-                  : 400;
+            const status = isInternalDatabaseError(error)
+                ? 500
+                : errorMessage.includes('permiso')
+                  ? 403
+                  : errorMessage.includes('no existe')
+                    ? 404
+                    : 400;
 
             res.status(status).json({
                 success: false,

@@ -21,6 +21,9 @@ export class LifestyleProfileEntity {
 
     // Lógica de negocio encapsulada para garantizar la validez del estado
     private validateBusinessRules(): void {
+        if (!Number.isFinite(this.minBudget) || !Number.isFinite(this.maxBudget)) {
+            throw new Error('El presupuesto debe ser un número válido.');
+        }
         if (this.minBudget < 0 || this.maxBudget <= 0) {
             throw new Error('El presupuesto debe ser un valor positivo.');
         }

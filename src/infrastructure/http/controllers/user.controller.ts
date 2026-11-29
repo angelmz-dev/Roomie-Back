@@ -4,6 +4,15 @@ import { RegisterUserUseCase } from '../../../application/use-cases/register-use
 import { LoginUserUseCase } from '../../../application/use-cases/login-user.use-case.js';
 import type { RegisterUserDTO } from '../../../application/dtos/register-user.dto.js';
 import type { LoginUserDTO } from '../../../application/dtos/login-user.dto.js';
+import {
+    isInternalDatabaseError,
+    sanitizeHttpErrorMessage,
+} from '../utils/prisma-error.util.js';
+
+const MIN_REGISTER_PASSWORD_LENGTH = 8;
+const MAX_BCRYPT_PASSWORD_BYTES = 72;
+const MAX_FULL_NAME_LENGTH = 120;
+const MAX_EMAIL_LENGTH = 254;
 
 export class UserController {
     constructor(
@@ -13,10 +22,33 @@ export class UserController {
 
     public register = async (req: Request, res: Response): Promise<void> => {
         try {
-            const { email, fullName, password } = req.body;
+            const body: unknown = req.body;
+            if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+                res.status(400).json({
+                    success: false,
+                    error: 'El cuerpo de la petición es inválido.',
+                });
+                return;
+            }
 
-            // Validación defensiva en la frontera HTTP (Fail-Fast)
-            if (!email || !fullName || !password) {
+            const { email, fullName, password } = body as Record<string, unknown>;
+
+            if (
+                typeof email !== 'string' ||
+                typeof fullName !== 'string' ||
+                typeof password !== 'string'
+            ) {
+                res.status(400).json({
+                    success: false,
+                    error: 'Todos los campos (email, fullName, password) son obligatorios y deben ser texto.',
+                });
+                return;
+            }
+
+            const trimmedEmail = email.trim();
+            const trimmedFullName = fullName.trim();
+
+            if (!trimmedEmail || !trimmedFullName || password.length === 0) {
                 res.status(400).json({
                     success: false,
                     error: 'Todos los campos (email, fullName, password) son obligatorios.',
@@ -24,16 +56,38 @@ export class UserController {
                 return;
             }
 
-            // Mapeo explícito hacia el DTO de la capa de Aplicación
+            if (trimmedEmail.length > MAX_EMAIL_LENGTH || trimmedFullName.length > MAX_FULL_NAME_LENGTH) {
+                res.status(400).json({
+                    success: false,
+                    error: 'El correo o el nombre completo superan la longitud máxima permitida.',
+                });
+                return;
+            }
+
+            if (password.length < MIN_REGISTER_PASSWORD_LENGTH) {
+                res.status(400).json({
+                    success: false,
+                    error: 'La contraseña debe contener al menos 8 caracteres.',
+                });
+                return;
+            }
+
+            if (Buffer.byteLength(password, 'utf8') > MAX_BCRYPT_PASSWORD_BYTES) {
+                res.status(400).json({
+                    success: false,
+                    error: 'La contraseña excede la longitud máxima permitida (72 bytes).',
+                });
+                return;
+            }
+
             const dto: RegisterUserDTO = {
-                email,
-                fullName,
+                email: trimmedEmail,
+                fullName: trimmedFullName,
                 passwordText: password,
             };
 
             const newUser = await this.registerUserUseCase.execute(dto);
 
-            // Respuesta limpia omitiendo el passwordHash por seguridad
             res.status(201).json({
                 success: true,
                 message: 'Usuario registrado exitosamente en RoomieMatch.',
@@ -45,23 +99,33 @@ export class UserController {
                 },
             });
         } catch (error: unknown) {
-            const errorMessage =
-                error instanceof Error ? error.message : 'Error inesperado al registrar el usuario.';
+            const status = isInternalDatabaseError(error) ? 500 : 400;
+            const errorMessage = sanitizeHttpErrorMessage(
+                error,
+                'Error inesperado al registrar el usuario.'
+            );
 
-            res.status(400).json({
+            res.status(status).json({
                 success: false,
                 error: errorMessage,
             });
         }
     };
 
-    // Método para el Login de usuario
     public login = async (req: Request, res: Response): Promise<void> => {
         try {
-            const { email, password } = req.body;
+            const body: unknown = req.body;
+            if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+                res.status(400).json({
+                    success: false,
+                    error: 'El cuerpo de la petición es inválido.',
+                });
+                return;
+            }
 
-            // 1. Validación defensiva en la frontera HTTP (Fail-Fast)
-            if (!email || !password) {
+            const { email, password } = body as Record<string, unknown>;
+
+            if (typeof email !== 'string' || typeof password !== 'string') {
                 res.status(400).json({
                     success: false,
                     error: 'El email y la contraseña son obligatorios.',
@@ -69,26 +133,35 @@ export class UserController {
                 return;
             }
 
-            // 2. Mapeo hacia el DTO de la capa de Aplicación
+            const trimmedEmail = email.trim();
+            if (!trimmedEmail || password.length === 0) {
+                res.status(400).json({
+                    success: false,
+                    error: 'El email y la contraseña son obligatorios.',
+                });
+                return;
+            }
+
             const dto: LoginUserDTO = {
-                email,
+                email: trimmedEmail,
                 passwordText: password,
             };
 
-            // 3. Ejecución del Caso de Uso
             const response = await this.loginUserUseCase.execute(dto);
 
-            // 4. Respuesta HTTP 200 OK con el Token y datos del usuario
             res.status(200).json({
                 success: true,
                 message: 'Autenticación exitosa',
                 data: response,
             });
         } catch (error: unknown) {
-            const errorMessage =
-                error instanceof Error ? error.message : 'Error en la autenticación';
+            const status = isInternalDatabaseError(error) ? 500 : 401;
+            const errorMessage = sanitizeHttpErrorMessage(
+                error,
+                'Error en la autenticación.'
+            );
 
-            res.status(401).json({
+            res.status(status).json({
                 success: false,
                 error: errorMessage,
             });
