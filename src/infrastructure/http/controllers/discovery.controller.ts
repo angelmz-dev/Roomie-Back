@@ -2,6 +2,10 @@
 import type { Request, Response } from 'express';
 import { GetCompatibleProfilesUseCase } from '../../../application/use-cases/get-compatible-profiles.use-case.js';
 import type { PaginationDTO } from '../../../application/dtos/pagination.dto.js';
+import {
+    isInternalDatabaseError,
+    sanitizeHttpErrorMessage,
+} from '../utils/prisma-error.util.js';
 
 export class DiscoveryController {
     constructor(private readonly getCompatibleProfilesUseCase: GetCompatibleProfilesUseCase) { }
@@ -10,19 +14,17 @@ export class DiscoveryController {
         try {
             const currentUserId = req.user?.id;
 
-            // Validación de seguridad (Fail-Fast)
             if (!currentUserId) {
                 res.status(401).json({ success: false, error: 'Usuario no autenticado.' });
                 return;
             }
 
-            // Extracción y sanitización de Query Parameters para la paginación
-            const page = parseInt(req.query.page as string) || 1;
-            const limit = parseInt(req.query.limit as string) || 10;
+            const page = parseInt(req.query.page as string, 10) || 1;
+            const limit = parseInt(req.query.limit as string, 10) || 10;
 
             const pagination: PaginationDTO = {
                 page: page > 0 ? page : 1,
-                limit: limit > 0 && limit <= 50 ? limit : 10, // Límite máximo de 50 para evitar sobrecarga
+                limit: limit > 0 && limit <= 50 ? limit : 10,
             };
 
             const profiles = await this.getCompatibleProfilesUseCase.execute(currentUserId, pagination);
@@ -38,9 +40,15 @@ export class DiscoveryController {
                 data: profiles,
             });
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Error al generar el feed de discovery.';
-            // Si el error es porque el usuario no tiene su propio perfil creado, es un 400 (Bad Request)
-            const statusCode = errorMessage.includes('Debes completar tu perfil') ? 400 : 500;
+            const errorMessage = sanitizeHttpErrorMessage(
+                error,
+                'Error al generar el feed de discovery.'
+            );
+            const statusCode = isInternalDatabaseError(error)
+                ? 500
+                : errorMessage.includes('Debes completar tu perfil')
+                  ? 400
+                  : 500;
 
             res.status(statusCode).json({
                 success: false,

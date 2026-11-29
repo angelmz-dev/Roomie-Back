@@ -1,3 +1,4 @@
+// src/infrastructure/websockets/socket.server.ts
 import type { IncomingMessage, Server as HttpServer } from 'http';
 import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { JwtTokenService } from '../services/jwt-token.service.js';
@@ -5,10 +6,22 @@ import { PrismaChatMessageRepository } from '../repositories/prisma-chat-message
 import { PrismaMatchRepository } from '../repositories/prisma-match.repository.js';
 import { SendChatMessageUseCase } from '../../application/use-cases/send-chat-message.use-case.js';
 import type { ChatMessageEntity } from '../../domain/entities/chat-message.entity.js';
+import {
+    isOriginAllowed,
+    resolveAllowedOrigins,
+} from '../http/config/cors.config.js';
+import { sanitizeHttpErrorMessage } from '../http/utils/prisma-error.util.js';
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_IDENTIFIER_LENGTH = 100;
 const MAX_MESSAGE_LENGTH = 1000;
+const SOCKET_MAX_HTTP_BUFFER_SIZE = 16 * 1024; // 16 KB
+
+const MESSAGE_RATE_LIMIT_MAX = 30;
+const MESSAGE_RATE_LIMIT_WINDOW_MS = 60_000;
+const JOIN_RATE_LIMIT_MAX = 60;
+const JOIN_RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_CLEANUP_INTERVAL_MS = 5 * 60_000;
 
 type SocketErrorCode =
     | 'TOKEN_EXPIRED'
@@ -17,6 +30,7 @@ type SocketErrorCode =
     | 'NOT_FOUND'
     | 'INVALID_PAYLOAD'
     | 'STALE_OPERATION'
+    | 'RATE_LIMITED'
     | 'SEND_FAILED';
 
 type SocketAckResponse<T> =
@@ -30,60 +44,51 @@ interface AuthenticatedSocket extends Socket {
     roomOpVersion?: number;
 }
 
+/**
+ * In-memory per-authenticated-user sliding window rate limiter.
+ * Persists across socket reconnections for the same userId and periodically
+ * prunes expired entries to keep memory bounded (single-instance MVP).
+ */
+class UserSlidingWindowLimiter {
+    private readonly buckets = new Map<string, number[]>();
+    private readonly maxEvents: number;
+    private readonly windowMs: number;
+
+    constructor(maxEvents: number, windowMs: number) {
+        this.maxEvents = maxEvents;
+        this.windowMs = windowMs;
+    }
+
+    public consume(userId: string, now: number = Date.now()): boolean {
+        const cutoff = now - this.windowMs;
+        const existing = this.buckets.get(userId);
+        const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+        if (active.length >= this.maxEvents) {
+            this.buckets.set(userId, active);
+            return false;
+        }
+
+        active.push(now);
+        this.buckets.set(userId, active);
+        return true;
+    }
+
+    public pruneExpired(now: number = Date.now()): void {
+        const cutoff = now - this.windowMs;
+        for (const [key, timestamps] of this.buckets.entries()) {
+            const active = timestamps.filter((ts) => ts > cutoff);
+            if (active.length === 0) {
+                this.buckets.delete(key);
+            } else {
+                this.buckets.set(key, active);
+            }
+        }
+    }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function normalizeOrigin(origin: string): string {
-    return origin.trim().replace(/\/+$/, '');
-}
-
-function resolveAllowedOrigins(): string[] {
-    const rawEnv = process.env.FRONTEND_URL?.trim();
-    const isProduction = process.env.NODE_ENV === 'production';
-
-    if (rawEnv && rawEnv.length > 0) {
-        const entries = rawEnv
-            .split(',')
-            .map(normalizeOrigin)
-            .filter((entry) => entry.length > 0);
-
-        if (entries.includes('*')) {
-            if (isProduction) {
-                throw new Error(
-                    'FRONTEND_URL no puede utilizar wildcard (*) en producción.'
-                );
-            }
-        }
-
-        const validOrigins = entries.filter((entry) => {
-            if (entry === '*') return false;
-            try {
-                const parsed = new URL(entry);
-                return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-            } catch {
-                return false;
-            }
-        });
-
-        if (validOrigins.length > 0) {
-            return validOrigins;
-        }
-
-        if (isProduction) {
-            throw new Error(
-                'FRONTEND_URL no contiene orígenes HTTP/HTTPS válidos en producción.'
-            );
-        }
-    }
-
-    if (isProduction) {
-        throw new Error(
-            'La variable de entorno FRONTEND_URL es obligatoria en producción para Socket.IO.'
-        );
-    }
-
-    return ['http://localhost:5173'];
 }
 
 function safeAck<T>(ack: unknown, response: SocketAckResponse<T>): void {
@@ -136,6 +141,7 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
     const allowedOrigins = resolveAllowedOrigins();
 
     const io = new SocketIOServer(httpServer, {
+        maxHttpBufferSize: SOCKET_MAX_HTTP_BUFFER_SIZE,
         cors: {
             origin: allowedOrigins,
             methods: ['GET', 'POST'],
@@ -147,8 +153,7 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
         ) => {
             const originHeader = req.headers.origin;
             if (typeof originHeader === 'string' && originHeader.trim().length > 0) {
-                const normalized = normalizeOrigin(originHeader);
-                if (!allowedOrigins.includes(normalized)) {
+                if (!isOriginAllowed(originHeader, allowedOrigins)) {
                     callback('Origen no permitido.', false);
                     return;
                 }
@@ -161,6 +166,25 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
     const chatRepo = new PrismaChatMessageRepository();
     const matchRepo = new PrismaMatchRepository();
     const sendChatMessageUseCase = new SendChatMessageUseCase(chatRepo, matchRepo);
+
+    const messageRateLimiter = new UserSlidingWindowLimiter(
+        MESSAGE_RATE_LIMIT_MAX,
+        MESSAGE_RATE_LIMIT_WINDOW_MS
+    );
+    const joinRateLimiter = new UserSlidingWindowLimiter(
+        JOIN_RATE_LIMIT_MAX,
+        JOIN_RATE_LIMIT_WINDOW_MS
+    );
+
+    const cleanupInterval = setInterval(() => {
+        messageRateLimiter.pruneExpired();
+        joinRateLimiter.pruneExpired();
+    }, RATE_LIMIT_CLEANUP_INTERVAL_MS);
+    cleanupInterval.unref();
+
+    httpServer.once('close', () => {
+        clearInterval(cleanupInterval);
+    });
 
     // 1. Middleware de Autenticación JWT para WebSockets
     io.use((socket: AuthenticatedSocket, next) => {
@@ -252,6 +276,18 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
                 return;
             }
 
+            const authenticatedUserId = socket.userId as string;
+            if (!joinRateLimiter.consume(authenticatedUserId)) {
+                const message = 'Demasiados cambios de conversación en poco tiempo. Espera un momento.';
+                socket.emit('chat_error', { code: 'RATE_LIMITED', message });
+                safeAck<{ matchId: string }>(ack, {
+                    ok: false,
+                    code: 'RATE_LIMITED',
+                    error: message,
+                });
+                return;
+            }
+
             const matchId = extractMatchId(rawMatchId);
             if (!matchId) {
                 const message = 'El identificador del match es inválido.';
@@ -295,7 +331,8 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
                 }
 
                 const isParticipant =
-                    match.user1Id === socket.userId || match.user2Id === socket.userId;
+                    match.user1Id === authenticatedUserId ||
+                    match.user2Id === authenticatedUserId;
 
                 if (!isParticipant) {
                     const message = 'No tienes permiso para unirte a esta sala.';
@@ -364,6 +401,8 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
                 return;
             }
 
+            const authenticatedUserId = socket.userId as string;
+
             if (!isRecord(rawPayload)) {
                 const message = 'El formato del mensaje es inválido.';
                 socket.emit('chat_error', { code: 'INVALID_PAYLOAD', message });
@@ -412,22 +451,31 @@ export const initializeSocketServer = (httpServer: HttpServer): SocketIOServer =
                 return;
             }
 
+            if (!messageRateLimiter.consume(authenticatedUserId)) {
+                const message = 'Has enviado demasiados mensajes en el último minuto. Espera un momento.';
+                socket.emit('chat_error', { code: 'RATE_LIMITED', message });
+                safeAck<ChatMessageEntity>(ack, {
+                    ok: false,
+                    code: 'RATE_LIMITED',
+                    error: message,
+                });
+                return;
+            }
+
             try {
-                // senderId proviene exclusivamente de la identidad verificada del socket
                 const savedMessage = await sendChatMessageUseCase.execute({
                     matchId,
-                    senderId: socket.userId as string,
+                    senderId: authenticatedUserId,
                     content: trimmedContent,
                 });
 
-                // Emitimos el mensaje persistido a ambos usuarios en la sala y confirmamos por ACK
                 io.to(matchId).emit('receive_message', savedMessage);
                 safeAck<ChatMessageEntity>(ack, { ok: true, data: savedMessage });
             } catch (error: unknown) {
-                const message =
-                    error instanceof Error
-                        ? error.message
-                        : 'No se pudo enviar el mensaje.';
+                const message = sanitizeHttpErrorMessage(
+                    error,
+                    'No se pudo enviar el mensaje.'
+                );
                 const code: SocketErrorCode = message.includes('permiso')
                     ? 'FORBIDDEN'
                     : message.includes('no existe')

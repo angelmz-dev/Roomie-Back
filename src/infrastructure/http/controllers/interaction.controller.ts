@@ -3,6 +3,12 @@ import type { Request, Response } from 'express';
 import { CreateInteractionUseCase } from '../../../application/use-cases/create-interaction.use-case.js';
 import { InteractionType } from '../../../domain/entities/interaction.entity.js';
 import type { CreateInteractionDTO } from '../../../application/dtos/create-interaction.dto.js';
+import {
+    isInternalDatabaseError,
+    sanitizeHttpErrorMessage,
+} from '../utils/prisma-error.util.js';
+
+const MAX_IDENTIFIER_LENGTH = 100;
 
 export class InteractionController {
     constructor(private readonly createInteractionUseCase: CreateInteractionUseCase) { }
@@ -16,10 +22,24 @@ export class InteractionController {
                 return;
             }
 
-            const { toUserId, type } = req.body;
+            const body: unknown = req.body;
+            if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+                res.status(400).json({
+                    success: false,
+                    error: 'El cuerpo de la petición es inválido.',
+                });
+                return;
+            }
 
-            // Validación Fail-Fast de datos de entrada
-            if (!toUserId || !Object.values(InteractionType).includes(type)) {
+            const { toUserId, type } = body as Record<string, unknown>;
+
+            if (
+                typeof toUserId !== 'string' ||
+                toUserId.trim().length === 0 ||
+                toUserId.trim().length > MAX_IDENTIFIER_LENGTH ||
+                typeof type !== 'string' ||
+                !Object.values(InteractionType).includes(type as InteractionType)
+            ) {
                 res.status(400).json({
                     success: false,
                     error: 'Faltan parámetros obligatorios o el tipo de interacción es inválido (debe ser LIKE o DISLIKE).',
@@ -29,7 +49,7 @@ export class InteractionController {
 
             const dto: CreateInteractionDTO = {
                 fromUserId: currentUserId,
-                toUserId,
+                toUserId: toUserId.trim(),
                 type: type as InteractionType,
             };
 
@@ -40,15 +60,21 @@ export class InteractionController {
                 message: 'Interacción registrada exitosamente.',
                 data: {
                     interaction: result.interaction,
-                    isMatch: result.isMatch, // Bandera crítica para la UI
+                    isMatch: result.isMatch,
                     match: result.match,
                 },
             });
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Error al registrar la interacción.';
+            const errorMessage = sanitizeHttpErrorMessage(
+                error,
+                'Error al registrar la interacción.'
+            );
 
-            // Si ya existía la interacción (según la regla de negocio), devolvemos 409 Conflict
-            const statusCode = errorMessage.includes('Ya has interactuado') ? 409 : 400;
+            const statusCode = isInternalDatabaseError(error)
+                ? 500
+                : errorMessage.includes('Ya has interactuado')
+                  ? 409
+                  : 400;
 
             res.status(statusCode).json({
                 success: false,

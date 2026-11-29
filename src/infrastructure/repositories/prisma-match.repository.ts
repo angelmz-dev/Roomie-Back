@@ -2,6 +2,7 @@
 import type { IMatchRepository, MatchWithUserDetails } from '../../domain/repositories/match.repository.interface.js';
 import { MatchEntity } from '../../domain/entities/match.entity.js';
 import { prisma } from '../database/prisma.client.js';
+import { isPrismaUniqueConstraintError } from '../http/utils/prisma-error.util.js';
 
 const MATCHED_USER_SELECT = {
     id: true,
@@ -19,17 +20,47 @@ const MATCHED_USER_SELECT = {
 
 export class PrismaMatchRepository implements IMatchRepository {
     public async create(user1Id: string, user2Id: string): Promise<MatchEntity> {
-        // Tupla ternaria para garantizar tipado estricto (evita string | undefined con noUncheckedIndexedAccess)
+        // Orden canónico para respetar el índice único @@unique([user1Id, user2Id])
         const [id1, id2] = user1Id < user2Id ? [user1Id, user2Id] : [user2Id, user1Id];
 
-        const match = await prisma.match.create({
-            data: {
-                user1Id: id1,
-                user2Id: id2,
-            },
-        });
+        try {
+            // Upsert idempotente: ante dos LIKE mutuos simultáneos garantiza exactamente 1 match sin error P2002
+            const match = await prisma.match.upsert({
+                where: {
+                    user1Id_user2Id: {
+                        user1Id: id1,
+                        user2Id: id2,
+                    },
+                },
+                create: {
+                    user1Id: id1,
+                    user2Id: id2,
+                },
+                update: {},
+            });
 
-        return new MatchEntity(match.id, match.user1Id, match.user2Id, match.createdAt);
+            return new MatchEntity(match.id, match.user1Id, match.user2Id, match.createdAt);
+        } catch (error: unknown) {
+            if (isPrismaUniqueConstraintError(error)) {
+                const existing = await prisma.match.findUnique({
+                    where: {
+                        user1Id_user2Id: {
+                            user1Id: id1,
+                            user2Id: id2,
+                        },
+                    },
+                });
+                if (existing) {
+                    return new MatchEntity(
+                        existing.id,
+                        existing.user1Id,
+                        existing.user2Id,
+                        existing.createdAt
+                    );
+                }
+            }
+            throw error;
+        }
     }
 
     public async findById(matchId: string): Promise<MatchEntity | null> {

@@ -1,6 +1,7 @@
 // src/infrastructure/http/controllers/match.controller.ts
 import type { Request, Response } from 'express';
 import { GetMyMatchesUseCase } from '../../../application/use-cases/get-my-matches.use-case.js';
+import { sanitizeHttpErrorMessage } from '../utils/prisma-error.util.js';
 
 export class MatchController {
     constructor(private readonly getMyMatchesUseCase: GetMyMatchesUseCase) { }
@@ -20,7 +21,10 @@ export class MatchController {
                 data: matches,
             });
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Error al obtener los matches.';
+            const errorMessage = sanitizeHttpErrorMessage(
+                error,
+                'Error al obtener los matches.'
+            );
             res.status(500).json({ success: false, error: errorMessage });
         }
     };
